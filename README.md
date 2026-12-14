@@ -6,9 +6,9 @@ Jintao Sun, Zhedong Zheng, Gangyi Ding · *Pattern Recognition*, 2026
 
 [Journal article](https://doi.org/10.1016/j.patcog.2026.113783) · [arXiv](https://arxiv.org/abs/2604.08877) · [APTM](https://github.com/Shuyu-XJTU/APTM) · [Filtering-WoRA](https://github.com/JT-Sun/Filtering-WoRA)
 
-A description written for one camera view can omit details visible in another. WPU uses these same-person, cross-view pairs during training. It estimates their reliability from image–image and text–text agreement, then uses it to weight the contrastive loss. Group-wise image–text matching (GITM) trains the shared matching head on both views. Retrieval uses the standard two-stage pipeline.
+A description written for one camera view can omit details visible in another. WPU uses weak pairs from the same person during training. It estimates their reliability from image–image and text–text agreement, then uses it to weight the contrastive loss. Group-wise image–text matching (GITM) trains the shared matching head on both views. Retrieval uses the standard two-stage pipeline.
 
-This release reconstructs the training and evaluation code from the paper and the APTM implementation. The original training checkpoints and filtered MALS split are unavailable here. The following scores are the published results from Tables 2–4. They have not been remeasured with this release.
+This release reconstructs the training and evaluation code from the paper, surviving ijnew code and APTM. The default follows the ijnew negative sampler. The paper's Top-K construction is available separately. The original training checkpoints and filtered MALS split are unavailable here. The following scores are the published results from Tables 2–4. They have not been remeasured with this release.
 
 | Dataset | R@1 | R@5 | R@10 | mAP |
 | --- | ---: | ---: | ---: | ---: |
@@ -69,7 +69,9 @@ The paper uses filtered [MALS](https://github.com/Shuyu-XJTU/APTM#mals) data. Fo
 python run.py --task itr_gene --dist f8 --output_dir output/mals
 ```
 
-This paired pretraining path initializes SwinV2-B and BERT-base from timm and Hugging Face, then trains ITC, ITM and MLM for 32 epochs. It requires access to the initial weights and tokenizer on the first run. The stock Swin-B checkpoint from APTM has a different vision architecture. Use a compatible SwinV2-B checkpoint from this code for the next stage.
+With `attr: true`, each MALS row must also contain a `label` array of 27 integers in [APTM prompt order](dataset/attributes.py). Each attribute uses two prompts for values 0 and 1. Unknown values (-1) are ignored. The three attribute losses are averaged and added to ITC, ITM and MLM with `t: 0.8`. Attribute ITC and ITM use `LabelSmooth: 0.4`. Setting `attr: false` skips this supervision when labels are unavailable.
+
+Pretraining initializes SwinV2-B and BERT-base from timm and Hugging Face and runs for 32 epochs. It requires access to the initial weights and tokenizer on the first run. The stock Swin-B checkpoint from APTM has a different vision architecture. Use a compatible SwinV2-B checkpoint from this code for the next stage.
 
 ### Fine-tuning
 
@@ -80,7 +82,7 @@ python run.py --task itr_cuhk --dist f8 --output_dir output/cuhk \
 
 Use `itr_icfg` or `itr_rstp` with a separate output directory for each dataset. The paper uses eight GPUs, 35 pairs per GPU, 384 × 384 inputs, AdamW, three warm-up epochs and 30 fine-tuning epochs. Each run records the loss components in `train.jsonl` and saves the latest model in `checkpoint_last.pth`. Checkpoints initialize model weights only. Omitting `--checkpoint` starts from the generic vision and language weights and skips MALS pretraining.
 
-Use `--dist gpu0` for one GPU or `--dist fN` for N local processes. Set `--bs` for a global training batch size divisible by N. Each local anchor needs at least two other-identity samples for the default GITM setting. Smaller batches change the mining pool. Use `--config` to supply a custom YAML file.
+Use `--dist gpu0` for one GPU or `--dist fN` for N local processes. Set `--bs` for a global training batch size divisible by N. Each local batch must include at least two identities. Top-K requires at least K other-identity samples per anchor. Smaller batches change the mining pool. Use `--config` to supply a custom YAML file.
 
 ### Evaluation
 
@@ -95,15 +97,43 @@ The evaluator re-ranks the top 128 images per query with the matching head, comb
 
 | File | Role |
 | --- | --- |
-| [dataset/re_dataset.py](dataset/re_dataset.py) | Samples another image and its caption from the same identity. For a single view it falls back to another caption, then to the anchor if necessary. |
-| [models/aptm.py](models/aptm.py) | Implements the encoders, bidirectional ITC, detached uncertainty, learnable scale and hard-negative selection. |
-| [models/model_retrieval.py](models/model_retrieval.py) | Combines the strong pair and two weak pairs with the shared matching head. |
-| [trains.py](trains.py) | Computes the weighted objective and updates model parameters. |
+| [Retrieval.py](Retrieval.py) | Runs `train_attr` on MALS and `train_uncertainty_ijnew` on each retrieval dataset. |
+| [dataset/re_dataset.py](dataset/re_dataset.py) | Groups annotations by identity and loads the image and caption of the same sampled record. |
+| [models/attributes.py](models/attributes.py) | Computes attribute ITC, ITM and MLM for 54 prompts. |
+| [models/aptm.py](models/aptm.py) | Implements ITC, uncertainty weighting and negative mining. |
+| [models/model_retrieval.py](models/model_retrieval.py) | Defines `APTM_Retrieval_uncertainty_ijnew` and its shared APTM forward pass. |
+| [trains.py](trains.py) | Tokenizes the six-field batch, combines losses and updates parameters. |
 | [reTools.py](reTools.py) | Performs two-stage retrieval and full-gallery evaluation. |
 
-For Eqs. (3)–(4), the code computes `u = exp(-0.5 * (cos(I, Iw) + cos(T, Tw)))` and detaches it. It applies `ITC(I, Tw) / (gamma * u) + gamma * u` per pair before averaging, with `gamma = exp(log_gamma)` initialized to 1. The contrastive targets share probability across same-identity examples as in APTM.
+### Weak pairs and uncertainty
 
-For Eqs. (6)–(7), each auxiliary branch has one weak match and K different-identity negatives. Standard ITM contributes one match and two directional negatives. The default `gitm_k: 2` gives three positive and six negative terms per anchor. The strongest negative can contribute to both the standard and auxiliary losses. Eq. (10) uses `alpha: 0.5` and `beta: 0.1`.
+The fine-tuning configs use `weak_sampling: annotation`. The loader uniformly samples another record of the same person. A different caption can describe the same photograph. Use `--weak_sampling view` to prefer another photograph when available. A singleton reuses its own image and caption. The historical argument names `weak_neg_image` and `text_weak_neg_ids` refer to weak positives.
+
+For Eqs. (3)–(4), `u = exp(-0.5 * (cos(I, Iw) + cos(T, Tw)))` is detached. We apply `ITC(I, Tw) / (gamma * u) + gamma * u` per pair before averaging, with `gamma = exp(log_gamma)` initialized to 1. Same-identity examples share the target probability. The optional `--u_reduction batch` uses the global mean of u and mean weak ITC. Both modes stop gradients through u.
+
+### GITM and loss weights
+
+| Mining mode | Negative construction |
+| --- | --- |
+| `--mining ijnew` (default) | Compute separate similarity matrices for (I, T), (I, Tw) and (Iw, T). Mask same-person entries after softmax plus 1e-5. With K=2 each branch samples a negative image and a negative text using multinomial draws. With K=1 the two weak branches keep only the negative image for Tw and the negative text for Iw. |
+| `--mining topk` | Follow Eqs. (6)–(7) using the K highest-scoring other-person texts for I and images for T. The strongest negatives also enter standard ITM. |
+
+The three matches have positive labels. `--gitm_k 2` supplies six negative terms (neg3v6), and `--gitm_k 1` supplies four (neg3v4). These counts allow repeated samples. The two mining modes can give different gradients. The original run logs are unavailable to identify the mode used for each reported score.
+
+The default objective follows Eq. (10). The training loop weights each auxiliary term once.
+
+```text
+MLM + ITC + ITM + alpha * UITC + beta * (GITM_txt + GITM_img)
+```
+
+The fine-tuning defaults are `alpha: 0.5` and `beta: 0.1`. Table 11 describes a separate sweep with alpha fixed at 0.1. For example, run the beta = 0.1 setting as follows.
+
+```bash
+python run.py --task itr_cuhk --dist f8 --checkpoint output/mals/checkpoint_last.pth \
+  --alpha 0.1 --beta 0.1 --output_dir output/cuhk_a01_b01
+```
+
+Each epoch records the selected settings and losses in `train.jsonl`. Use separate output directories when changing settings.
 
 ## Citation
 

@@ -4,8 +4,8 @@ import random
 import torch
 
 
-def tokenize(tokenizer, texts, length):
-    tokens = tokenizer(list(texts), padding='max_length', truncation=True,
+def tokenize(tokenizer, texts, length, padding='max_length'):
+    tokens = tokenizer(list(texts), padding=padding, truncation=True,
                        max_length=length, return_tensors='pt')
     return tokens.input_ids, tokens.attention_mask
 

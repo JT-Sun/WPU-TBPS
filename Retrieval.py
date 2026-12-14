@@ -14,9 +14,9 @@ from torch.utils.data import DataLoader, DistributedSampler
 from transformers import BertTokenizer
 
 from dataset import create_dataset
-from models.model_retrieval import APTM_Retrieval
+from models.model_retrieval import APTM_Retrieval, APTM_Retrieval_uncertainty_ijnew
 from reTools import evaluation
-from trains import train
+from trains import train, train_attr, train_uncertainty_ijnew
 
 
 def schedule(config, steps):
@@ -47,6 +47,12 @@ def load_checkpoint(model, path, evaluate):
 def main(args):
     with open(args.config, encoding='utf-8') as f:
         cfg = yaml.safe_load(f)
+    for key in ('alpha', 'beta', 'mining', 'gitm_k', 'u_reduction', 'weak_sampling'):
+        value = getattr(args, key)
+        if value is not None:
+            if cfg['dataset'] == 'gene':
+                raise ValueError(f'{key} is a fine-tuning option')
+            cfg[key] = value
     if args.task and args.task != 'itr_' + cfg['dataset']:
         raise ValueError('Task does not match dataset in config')
     if args.evaluate and (not args.checkpoint or cfg['dataset'] == 'gene'):
@@ -80,7 +86,11 @@ def main(args):
     if not rank:
         out.mkdir(parents=True, exist_ok=True)
     tokenizer = BertTokenizer.from_pretrained(cfg['text_encoder'])
-    model = APTM_Retrieval(cfg, pretrained=not args.checkpoint)
+    if cfg['dataset'] == 'gene':
+        model = APTM_Retrieval(cfg, pretrained=not args.checkpoint)
+    else:
+        model = APTM_Retrieval_uncertainty_ijnew(
+            config=cfg, tokenizer=tokenizer, pretrained=not args.checkpoint)
     if args.checkpoint:
         load_checkpoint(model, args.checkpoint, args.evaluate)
     model.to(device)
@@ -100,9 +110,18 @@ def main(args):
     for epoch in range(cfg['epochs']):
         if sampler is not None:
             sampler.set_epoch(epoch)
-        stats = train(network, loader, optimizer, tokenizer, device, scheduler, cfg, scaler)
+        if cfg['dataset'] != 'gene':
+            stats = train_uncertainty_ijnew(network, loader, optimizer, tokenizer, epoch,
+                                            device, scheduler, cfg, scaler=scaler)
+        elif cfg.get('attr'):
+            stats = train_attr(network, loader, optimizer, tokenizer, epoch,
+                               device, scheduler, cfg, scaler=scaler)
+        else:
+            stats = train(network, loader, optimizer, tokenizer, device, scheduler, cfg, scaler)
         if not rank:
-            record = json.dumps(dict(epoch=epoch + 1, **stats))
+            settings = {k: cfg[k] for k in ('mining', 'gitm_k', 'alpha', 'beta', 'u_reduction',
+                                            'weak_sampling', 'attr', 't', 'LabelSmooth') if k in cfg}
+            record = json.dumps(dict(epoch=epoch + 1, settings=settings, **stats))
             print(record, flush=True)
             with open(out / 'train.jsonl', 'a', encoding='utf-8') as f:
                 f.write(record + '\n')
@@ -122,6 +141,12 @@ if __name__ == '__main__':
     parser.add_argument('--workers', type=int, default=4)
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--evaluate', action='store_true')
+    parser.add_argument('--alpha', type=float, help='UITC weight (Table 11 uses 0.1)')
+    parser.add_argument('--beta', type=float, help='Weight on the sum of both GITM terms')
+    parser.add_argument('--weak_sampling', choices=['annotation', 'view'])
+    parser.add_argument('--mining', choices=['ijnew', 'topk'])
+    parser.add_argument('--gitm_k', type=int, choices=[1, 2])
+    parser.add_argument('--u_reduction', choices=['pair', 'batch'])
     parser.add_argument('--fp32', action='store_true')
     try:
         main(parser.parse_args())

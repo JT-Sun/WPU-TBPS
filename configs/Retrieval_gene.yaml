@@ -21,3 +21,8 @@ lr: 1.0e-4
 weight_decay: 0.01
 warmup_steps: 2600
 min_lr: 1.0e-5
+
+# APTM attribute prompt learning
+attr: true
+LabelSmooth: 0.4
+t: 0.8

@@ -6,6 +6,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.distributed.nn.functional import all_gather
 
+from .attributes import AttributeLosses
 from .bert import BertConfig, BertForMaskedLM
 
 
@@ -19,7 +20,8 @@ def contrastive(image, text, pid, temperature):
     """Bidirectional ITC per anchor, with APTM's same-identity targets."""
     with torch.autocast(image.device.type, enabled=False):
         image, text = gather(image.float()), gather(text.float())
-        pid = gather(pid)
+        pid = (torch.arange(len(image), device=image.device) if pid is None
+               else gather(pid.reshape(-1)))
         targets = pid[:, None].eq(pid[None, :]).float()
         targets = targets / targets.sum(1, keepdim=True)
         scores = image @ text.T / temperature.clamp_min(1e-6)
@@ -65,16 +67,42 @@ def matching_groups(image, text, pid, k):
     return strong, txt, img
 
 
+@torch.no_grad()
+def sample_negatives(image, text, pid, temperature, direction='both'):
+    """APTM multinomial sampling, recomputed for each pair of feature banks."""
+    with torch.autocast(image.device.type, enabled=False):
+        scores = F.normalize(image.float()) @ F.normalize(text.float()).T
+        scores = scores / temperature.clamp_min(1e-6)
+    same = pid[:, None].eq(pid[None, :])
+    if same.all(1).any():
+        raise ValueError('Each local batch needs at least two identities')
+
+    def draw(logits):
+        weights = (logits.softmax(1) + 1e-5).masked_fill(same, 0)
+        return torch.multinomial(weights, 1).flatten()
+
+    anchor = torch.arange(len(pid), device=pid.device)
+    images, texts = [anchor], [anchor]
+    if direction in ('both', 'image'):
+        images.append(draw(scores.T))
+        texts.append(anchor)
+    if direction in ('both', 'text'):
+        images.append(anchor)
+        texts.append(draw(scores))
+    return torch.stack(images, 1), torch.stack(texts, 1)
+
+
 def objective(loss, alpha, beta):
     return (loss['mlm'] + loss['itc'] + loss['itm'] + alpha * loss['uitc']
             + beta * (loss['gitm_txt'] + loss['gitm_img']))
 
 
-class APTM(nn.Module):
+class APTM(AttributeLosses, nn.Module):
     """APTM encoders and shared matching head, with a SwinV2 token grid."""
 
     def __init__(self, config, pretrained=False):
         super().__init__()
+        self.attr_smoothing = config.get("LabelSmooth", 0.0)
         self.vision_encoder = timm.create_model(
             config['vision_encoder'], pretrained=pretrained, num_classes=0,
             img_size=config['image_res'], drop_path_rate=config['drop_path_rate'])
@@ -112,12 +140,60 @@ class APTM(nn.Module):
         text = F.normalize(self.text_proj(text_embeds[:, 0]).float(), dim=-1)
         return image, text
 
-    def matching_loss(self, images, texts, masks, group, smoothing=0.0):
+    def get_contrastive_loss(self, image_feat, text_feat, idx=None, reduction='mean'):
+        """APTM targets with a per-anchor option for uncertainty weighting."""
+        values = contrastive(F.normalize(image_feat.float()), F.normalize(text_feat.float()),
+                             idx, self.temp)
+        if reduction == 'none':
+            return values
+        if reduction == 'mean':
+            return values.mean()
+        raise ValueError(f'Unknown reduction: {reduction}')
+
+    def matching_loss(self, images, texts, masks, group, smoothing=0.0, image_atts=None, with_acc=False):
         i, t = group
         x = images[i.flatten()]
-        att = x.new_ones(x.shape[:2], dtype=torch.long)
+        att = x.new_ones(x.shape[:2], dtype=torch.long) if image_atts is None else image_atts[i.flatten()]
         fused = self.get_cross_embeds(x, att, texts[t.flatten()], masks[t.flatten()])
         logits = self.itm_head(fused[:, 0])
         labels = torch.zeros_like(i)
         labels[:, 0] = 1
-        return F.cross_entropy(logits, labels.flatten(), label_smoothing=smoothing)
+        loss = F.cross_entropy(logits, labels.flatten(), label_smoothing=smoothing)
+        if with_acc:
+            return loss, logits.detach().argmax(1).eq(labels.flatten()).float().mean()
+        return loss
+
+    def get_matching_loss_acc(self, image_embeds, image_atts, image_feat,
+                              text_embeds, text_atts, text_feat, idx=None, direction='both'):
+        if idx is None:
+            idx = torch.arange(len(image_feat), device=image_feat.device)
+        group = sample_negatives(image_feat, text_feat, idx.flatten(), self.temp, direction)
+        return self.matching_loss(image_embeds, text_embeds, text_atts, group,
+                                  self.smoothing, image_atts, with_acc=True)
+
+    def get_matching_loss_acc_ijtext_c2(self, image_embeds, image_atts, image_feat,
+                                        text_embeds, text_atts, text_feat, idx=None):
+        """Strong images and weak texts. Draw a negative in both directions."""
+        return self.get_matching_loss_acc(image_embeds, image_atts, image_feat,
+                                          text_embeds, text_atts, text_feat, idx)
+
+    def get_matching_loss_acc_ijimg_c2(self, image_embeds, image_atts, image_feat,
+                                       text_embeds, text_atts, text_feat, idx=None):
+        """Weak images and strong texts. Draw a negative in both directions."""
+        return self.get_matching_loss_acc(image_embeds, image_atts, image_feat,
+                                          text_embeds, text_atts, text_feat, idx)
+
+    def get_matching_loss_acc_ijtext_c(self, *args, **kwargs):
+        return self.get_matching_loss_acc(*args, direction='image', **kwargs)
+
+    def get_matching_loss_acc_ijimg_c(self, *args, **kwargs):
+        return self.get_matching_loss_acc(*args, direction='text', **kwargs)
+
+    def get_uncentrainty_loss_itc(self, loss_itc_ij, image_feat_i, text_feat_i,
+                                  image_feat_j, text_feat_j):
+        """Historical method name. Eq. (3) is detached in both reductions."""
+        u = uncertainty(image_feat_i, text_feat_i, image_feat_j, text_feat_j)
+        if self.u_reduction == 'batch':
+            scale = self.log_gamma.exp() * gather(u).mean()
+            return loss_itc_ij.mean() / scale.clamp_min(1e-6) + scale
+        return uitc(loss_itc_ij, u, self.log_gamma)
