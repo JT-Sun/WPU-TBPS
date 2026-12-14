@@ -12,7 +12,7 @@ from timm.models.swin_transformer_v2 import SwinTransformerV2
 
 from dataset.attributes import ATTRIBUTE_PROMPTS
 from dataset.re_dataset import re_train_dataset
-from models.aptm import objective, sample_negatives, uncertainty
+from models.aptm import objective, pretrain_negatives, uncertainty
 from models.attributes import prompt_targets
 from models.model_retrieval import APTM_Retrieval, APTM_Retrieval_uncertainty_ijnew
 
@@ -61,12 +61,12 @@ class IJNewTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, '27'):
                     re_train_dataset(dict(cfg, dataset='gene', attr=True), None)
 
-    def test_sampler_probabilities_and_identity(self):
+    def test_mals_sampler_probabilities_and_identity(self):
         fi, ft, temp = torch.randn(4, 6), torch.randn(4, 6), torch.tensor(0.4)
         sim = F.normalize(fi) @ F.normalize(ft).T / temp
         same = self.pid[:, None] == self.pid[None, :]
         with patch('torch.multinomial', wraps=torch.multinomial) as draw:
-            i, t = sample_negatives(fi, ft, self.pid, temp)
+            i, t = pretrain_negatives(fi, ft, self.pid, temp)
             self.assertEqual(draw.call_count, 2)
             for call, scores in zip(draw.call_args_list, [sim.T, sim]):
                 expected = (scores.softmax(1) + 1e-5).masked_fill(same, 0)
@@ -74,7 +74,7 @@ class IJNewTests(unittest.TestCase):
         self.assertTrue((self.pid[i[:, 0]] == self.pid[t[:, 0]]).all())
         self.assertTrue((self.pid[i[:, 1:]] != self.pid[t[:, 1:]]).all())
         with self.assertRaises(ValueError):
-            sample_negatives(fi, ft, torch.zeros_like(self.pid), temp)
+            pretrain_negatives(fi, ft, torch.zeros_like(self.pid), temp)
 
     def test_ijnew_banks_counts_and_weights(self):
         model = tiny_model('cuhk')
@@ -82,17 +82,22 @@ class IJNewTests(unittest.TestCase):
         text, masked = tokens(4)
         weak, _ = tokens(4)
         args = (image, image.flip(3), *text, *weak, *masked)
-        for k, directions in [(2, ['both'] * 3), (1, ['both', 'image', 'text'])]:
+        for k in (1, 2):
             model.k = k
-            with patch('models.aptm.sample_negatives', wraps=sample_negatives) as draw:
-                torch.manual_seed(3)
+            with patch('torch.multinomial', side_effect=AssertionError('Expected Top-K')), \
+                    patch.object(model, 'matching_loss', wraps=model.matching_loss) as match:
                 parts = model(*args, idx=self.pid, return_parts=True)
-            calls = [c.args for c in draw.call_args_list]
-            self.assertEqual([a[4] for a in calls], directions)
-            self.assertIs(calls[0][0], calls[1][0])
-            self.assertIs(calls[0][1], calls[2][1])
-            self.assertIsNot(calls[0][0], calls[2][0])
-            self.assertIsNot(calls[0][1], calls[1][1])
+            self.assertEqual(match.call_count, 3)
+            strong, txt, img = [c.args[3] for c in match.call_args_list]
+            n = len(self.pid)
+            anchor = torch.arange(n)
+            torch.testing.assert_close(txt[1][:, 0], anchor + n)
+            torch.testing.assert_close(img[0][:, 0], anchor + n)
+            torch.testing.assert_close(txt[1][:, 1], strong[1][:, 1])
+            torch.testing.assert_close(img[0][:, 1], strong[0][:, 2])
+            self.assertEqual(sum(i.size(1) - 1 for i, _ in (strong, txt, img)), 2 + 2*k)
+            for i, t in (strong, txt, img):
+                self.assertTrue((self.pid[i[:, 1:]] != self.pid[t[:, 1:]]).all())
             torch.manual_seed(3)
             u, itc, itm, mlm, acc = model(*args, idx=self.pid)
             self.assertTrue(0 <= acc <= 1)
@@ -100,11 +105,15 @@ class IJNewTests(unittest.TestCase):
                 torch.testing.assert_close(objective(parts, alpha, 0.1), itc + itm + mlm + alpha * u)
         objective(parts, 0.5, 0.1).backward()
         self.assertNotEqual(model.log_gamma.grad.item(), 0)
-        model.mining = 'topk'
-        with patch('models.aptm.sample_negatives') as draw:
-            parts = model(*args, idx=self.pid, return_parts=True)
-            draw.assert_not_called()
-        self.assertTrue(torch.isfinite(objective(parts, 0.5, 0.1)))
+
+    def test_wora_top50_config(self):
+        cfg = yaml.safe_load(Path('configs/Retrieval_gene_wora_top50.yaml').read_text())
+        base = yaml.safe_load(Path('configs/Retrieval_gene.yaml').read_text())
+        names = ['4x']
+        for family in ('c_g_a', 'i_g_a'):
+            names.extend([family] + [f'{family}_{i}' for i in range(44)])
+        files = [f'data/finetune/gene_attrs/g_{name}_attrs.json' for name in names]
+        self.assertEqual(cfg, dict(base, train_file=files, image_root='images/CUHK-PEDES/'))
 
     def test_uncertainty_reductions(self):
         model = tiny_model('cuhk')

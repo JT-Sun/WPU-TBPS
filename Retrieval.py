@@ -47,7 +47,9 @@ def load_checkpoint(model, path, evaluate):
 def main(args):
     with open(args.config, encoding='utf-8') as f:
         cfg = yaml.safe_load(f)
-    for key in ('alpha', 'beta', 'mining', 'gitm_k', 'u_reduction', 'weak_sampling'):
+    if cfg.get('mining', 'topk') != 'topk':
+        raise ValueError('This release uses Top-K GITM. Remove the obsolete mining setting to continue.')
+    for key in ('alpha', 'beta', 'gitm_k', 'u_reduction', 'weak_sampling'):
         value = getattr(args, key)
         if value is not None:
             if cfg['dataset'] == 'gene':
@@ -119,7 +121,7 @@ def main(args):
         else:
             stats = train(network, loader, optimizer, tokenizer, device, scheduler, cfg, scaler)
         if not rank:
-            settings = {k: cfg[k] for k in ('mining', 'gitm_k', 'alpha', 'beta', 'u_reduction',
+            settings = {k: cfg[k] for k in ('gitm_k', 'alpha', 'beta', 'u_reduction',
                                             'weak_sampling', 'attr', 't', 'LabelSmooth') if k in cfg}
             record = json.dumps(dict(epoch=epoch + 1, settings=settings, **stats))
             print(record, flush=True)
@@ -144,7 +146,6 @@ if __name__ == '__main__':
     parser.add_argument('--alpha', type=float, help='UITC weight (Table 11 uses 0.1)')
     parser.add_argument('--beta', type=float, help='Weight on the sum of both GITM terms')
     parser.add_argument('--weak_sampling', choices=['annotation', 'view'])
-    parser.add_argument('--mining', choices=['ijnew', 'topk'])
     parser.add_argument('--gitm_k', type=int, choices=[1, 2])
     parser.add_argument('--u_reduction', choices=['pair', 'batch'])
     parser.add_argument('--fp32', action='store_true')

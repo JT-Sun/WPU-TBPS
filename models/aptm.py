@@ -46,7 +46,8 @@ def uitc(losses, u, log_gamma):
 
 @torch.no_grad()
 def hard_negatives(image, text, pid, k):
-    """Return top-k text and image indices for every local anchor."""
+    """Rank normalized embeddings in both directions, excluding the anchor identity."""
+    pid = pid.reshape(-1)
     with torch.autocast(image.device.type, enabled=False):
         sim = image.float() @ text.float().T
     same = pid[:, None].eq(pid[None, :])
@@ -57,7 +58,7 @@ def hard_negatives(image, text, pid, k):
 
 
 def matching_groups(image, text, pid, k):
-    """Index into [anchor; weak] token banks. Each row starts with a match."""
+    """Eqs. (6)-(7). Each row starts with a match in the [anchor; weak] banks."""
     neg_t, neg_i = hard_negatives(image, text, pid, k)
     a = torch.arange(len(pid), device=pid.device)[:, None]
     w = a + len(pid)
@@ -68,8 +69,8 @@ def matching_groups(image, text, pid, k):
 
 
 @torch.no_grad()
-def sample_negatives(image, text, pid, temperature, direction='both'):
-    """APTM multinomial sampling, recomputed for each pair of feature banks."""
+def pretrain_negatives(image, text, pid, temperature):
+    """Original APTM matching for MALS pretraining only."""
     with torch.autocast(image.device.type, enabled=False):
         scores = F.normalize(image.float()) @ F.normalize(text.float()).T
         scores = scores / temperature.clamp_min(1e-6)
@@ -82,14 +83,9 @@ def sample_negatives(image, text, pid, temperature, direction='both'):
         return torch.multinomial(weights, 1).flatten()
 
     anchor = torch.arange(len(pid), device=pid.device)
-    images, texts = [anchor], [anchor]
-    if direction in ('both', 'image'):
-        images.append(draw(scores.T))
-        texts.append(anchor)
-    if direction in ('both', 'text'):
-        images.append(anchor)
-        texts.append(draw(scores))
-    return torch.stack(images, 1), torch.stack(texts, 1)
+    images = torch.stack([anchor, draw(scores.T), anchor], 1)
+    texts = torch.stack([anchor, anchor, draw(scores)], 1)
+    return images, texts
 
 
 def objective(loss, alpha, beta):
@@ -162,32 +158,6 @@ class APTM(AttributeLosses, nn.Module):
         if with_acc:
             return loss, logits.detach().argmax(1).eq(labels.flatten()).float().mean()
         return loss
-
-    def get_matching_loss_acc(self, image_embeds, image_atts, image_feat,
-                              text_embeds, text_atts, text_feat, idx=None, direction='both'):
-        if idx is None:
-            idx = torch.arange(len(image_feat), device=image_feat.device)
-        group = sample_negatives(image_feat, text_feat, idx.flatten(), self.temp, direction)
-        return self.matching_loss(image_embeds, text_embeds, text_atts, group,
-                                  self.smoothing, image_atts, with_acc=True)
-
-    def get_matching_loss_acc_ijtext_c2(self, image_embeds, image_atts, image_feat,
-                                        text_embeds, text_atts, text_feat, idx=None):
-        """Strong images and weak texts. Draw a negative in both directions."""
-        return self.get_matching_loss_acc(image_embeds, image_atts, image_feat,
-                                          text_embeds, text_atts, text_feat, idx)
-
-    def get_matching_loss_acc_ijimg_c2(self, image_embeds, image_atts, image_feat,
-                                       text_embeds, text_atts, text_feat, idx=None):
-        """Weak images and strong texts. Draw a negative in both directions."""
-        return self.get_matching_loss_acc(image_embeds, image_atts, image_feat,
-                                          text_embeds, text_atts, text_feat, idx)
-
-    def get_matching_loss_acc_ijtext_c(self, *args, **kwargs):
-        return self.get_matching_loss_acc(*args, direction='image', **kwargs)
-
-    def get_matching_loss_acc_ijimg_c(self, *args, **kwargs):
-        return self.get_matching_loss_acc(*args, direction='text', **kwargs)
 
     def get_uncentrainty_loss_itc(self, loss_itc_ij, image_feat_i, text_feat_i,
                                   image_feat_j, text_feat_j):

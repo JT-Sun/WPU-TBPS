@@ -28,7 +28,6 @@ label_smoothing: 0.1
 alpha: 0.5
 beta: 0.1
 gitm_k: 2
-mining: ijnew
 weak_sampling: annotation
 u_reduction: pair
 

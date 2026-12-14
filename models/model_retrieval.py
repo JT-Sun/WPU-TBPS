@@ -2,17 +2,16 @@
 import torch
 from torch import nn
 
-from .aptm import APTM, matching_groups
+from .aptm import APTM, matching_groups, pretrain_negatives
 
 
 class APTM_Retrieval(APTM):
     def __init__(self, config, pretrained=False):
         super().__init__(config, pretrained)
         self.k = config.get('gitm_k', 2)
-        self.mining = config.get('mining', 'ijnew')
         self.u_reduction = config.get('u_reduction', 'pair')
-        if self.k not in (1, 2) or self.mining not in ('ijnew', 'topk'):
-            raise ValueError('Use gitm_k=1 or 2 and mining=ijnew or topk')
+        if self.k not in (1, 2):
+            raise ValueError('Use gitm_k=1 or 2')
         if self.u_reduction not in ('batch', 'pair'):
             raise ValueError('Use u_reduction=batch or pair')
         self.smoothing = config.get('label_smoothing', 0.0)
@@ -25,11 +24,11 @@ class APTM_Retrieval(APTM):
         x, x_atts = self.get_vision_embeds(image)
         y = self.get_text_embeds(*text)
         fi, ft = self.get_features(x, y)
-        if self.mining == 'topk' and weak_image is not None:
-            strong, txt, img = matching_groups(fi, ft, idx, self.k)
-            itm, acc = self.matching_loss(x, y, text[1], strong, self.smoothing, with_acc=True)
+        if weak_image is None:
+            strong = pretrain_negatives(fi, ft, idx.reshape(-1), self.temp)
         else:
-            itm, acc = self.get_matching_loss_acc(x, x_atts, fi, y, text[1], ft, idx)
+            strong, txt, img = matching_groups(fi, ft, idx, self.k)
+        itm, acc = self.matching_loss(x, y, text[1], strong, self.smoothing, with_acc=True)
         loss = {
             'itc': self.get_contrastive_loss(fi, ft, idx),
             'itm': itm,
@@ -45,32 +44,21 @@ class APTM_Retrieval(APTM):
         if eda is not None:
             aug = self.get_text_embeds(*eda)
             fa = nn.functional.normalize(self.text_proj(aug[:, 0]).float(), dim=-1)
-            if self.mining == 'ijnew':
-                aug_loss, _ = self.get_matching_loss_acc(x, x_atts, fi, aug, eda[1], fa, idx)
-            else:
-                group = matching_groups(fi, fa, idx, 1)[0]
-                aug_loss = self.matching_loss(x, aug, eda[1], group, self.smoothing)
+            group = matching_groups(fi, fa, idx, 1)[0]
+            aug_loss = self.matching_loss(x, aug, eda[1], group, self.smoothing)
             loss['itc'] += self.eda_weight * self.get_contrastive_loss(fi, fa, idx)
             loss['itm'] += self.eda_weight * aug_loss
 
         if weak_image is not None:
-            xw, xw_atts = self.get_vision_embeds(weak_image)
+            xw, _ = self.get_vision_embeds(weak_image)
             yw = self.get_text_embeds(*weak_text)
             fiw, ftw = self.get_features(xw, yw)
             weak_itc = self.get_contrastive_loss(fi, ftw, idx, reduction='none')
             loss['uitc'] = self.get_uncentrainty_loss_itc(weak_itc, fi, ft, fiw, ftw)
-            if self.mining == 'ijnew':
-                text_branch = (self.get_matching_loss_acc_ijtext_c2 if self.k == 2
-                               else self.get_matching_loss_acc_ijtext_c)
-                image_branch = (self.get_matching_loss_acc_ijimg_c2 if self.k == 2
-                                else self.get_matching_loss_acc_ijimg_c)
-                loss['gitm_txt'], _ = text_branch(x, x_atts, fi, yw, weak_text[1], ftw, idx)
-                loss['gitm_img'], _ = image_branch(xw, xw_atts, fiw, y, text[1], ft, idx)
-            else:
-                loss['gitm_txt'] = self.matching_loss(
-                    x, torch.cat([y, yw]), torch.cat([text[1], weak_text[1]]), txt, self.smoothing)
-                loss['gitm_img'] = self.matching_loss(
-                    torch.cat([x, xw]), y, text[1], img, self.smoothing)
+            loss['gitm_txt'] = self.matching_loss(
+                x, torch.cat([y, yw]), torch.cat([text[1], weak_text[1]]), txt, self.smoothing)
+            loss['gitm_img'] = self.matching_loss(
+                torch.cat([x, xw]), y, text[1], img, self.smoothing)
         return (loss, acc) if return_accuracy else loss
 
 
