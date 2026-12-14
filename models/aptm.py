@@ -1,0 +1,123 @@
+"""Weak-pair objectives and in-batch group construction."""
+import timm
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from torch import nn
+from torch.distributed.nn.functional import all_gather
+
+from .bert import BertConfig, BertForMaskedLM
+
+
+def gather(x):
+    if not dist.is_initialized() or dist.get_world_size() == 1:
+        return x
+    return torch.cat(all_gather(x.contiguous()), dim=0)
+
+
+def contrastive(image, text, pid, temperature):
+    """Bidirectional ITC per anchor, with APTM's same-identity targets."""
+    with torch.autocast(image.device.type, enabled=False):
+        image, text = gather(image.float()), gather(text.float())
+        pid = gather(pid)
+        targets = pid[:, None].eq(pid[None, :]).float()
+        targets = targets / targets.sum(1, keepdim=True)
+        scores = image @ text.T / temperature.clamp_min(1e-6)
+        i2t = -(targets * scores.log_softmax(1)).sum(1)
+        t2i = -(targets * scores.T.log_softmax(1)).sum(1)
+        return (i2t + t2i) / 2
+
+
+@torch.no_grad()
+def uncertainty(image, text, weak_image, weak_text):
+    """Eq. (3). The reliability path carries no gradients."""
+    visual = F.cosine_similarity(image.float(), weak_image.float())
+    verbal = F.cosine_similarity(text.float(), weak_text.float())
+    return torch.exp(-0.5 * (visual + verbal))
+
+
+def uitc(losses, u, log_gamma):
+    """Eq. (4). Align the local uncertainty with globally gathered ITC rows."""
+    scale = log_gamma.exp() * gather(u.detach())
+    return (losses / scale.clamp_min(1e-6) + scale).mean()
+
+
+@torch.no_grad()
+def hard_negatives(image, text, pid, k):
+    """Return top-k text and image indices for every local anchor."""
+    with torch.autocast(image.device.type, enabled=False):
+        sim = image.float() @ text.float().T
+    same = pid[:, None].eq(pid[None, :])
+    if k < 1 or (same.logical_not().sum(1) < k).any():
+        raise ValueError(f"Each anchor needs at least {k} other-ID samples per device")
+    sim.masked_fill_(same, -torch.inf)
+    return sim.topk(k, dim=1).indices, sim.T.topk(k, dim=1).indices
+
+
+def matching_groups(image, text, pid, k):
+    """Index into [anchor; weak] token banks. Each row starts with a match."""
+    neg_t, neg_i = hard_negatives(image, text, pid, k)
+    a = torch.arange(len(pid), device=pid.device)[:, None]
+    w = a + len(pid)
+    strong = (torch.cat([a, a, neg_i[:, :1]], 1), torch.cat([a, neg_t[:, :1], a], 1))
+    txt = (a.expand(-1, k + 1), torch.cat([w, neg_t], 1))
+    img = (torch.cat([w, neg_i], 1), a.expand(-1, k + 1))
+    return strong, txt, img
+
+
+def objective(loss, alpha, beta):
+    return (loss['mlm'] + loss['itc'] + loss['itm'] + alpha * loss['uitc']
+            + beta * (loss['gitm_txt'] + loss['gitm_img']))
+
+
+class APTM(nn.Module):
+    """APTM encoders and shared matching head, with a SwinV2 token grid."""
+
+    def __init__(self, config, pretrained=False):
+        super().__init__()
+        self.vision_encoder = timm.create_model(
+            config['vision_encoder'], pretrained=pretrained, num_classes=0,
+            img_size=config['image_res'], drop_path_rate=config['drop_path_rate'])
+        width = self.vision_encoder.num_features
+        bert = BertConfig.from_json_file(config['text_config'])
+        bert.encoder_width = width
+        if pretrained:
+            self.text_encoder = BertForMaskedLM.from_pretrained(config['text_encoder'], config=bert)
+        else:
+            self.text_encoder = BertForMaskedLM(bert)
+        dim = bert.hidden_size
+        self.vision_proj = nn.Linear(width, config['embed_dim'])
+        self.text_proj = nn.Linear(dim, config['embed_dim'])
+        self.temp = nn.Parameter(torch.tensor(config['temp']))
+        self.itm_head = nn.Sequential(nn.Linear(dim, 2 * dim), nn.LayerNorm(2 * dim),
+                                      nn.GELU(), nn.Linear(2 * dim, 2))
+
+    def get_vision_embeds(self, image):
+        grid = self.vision_encoder.forward_features(image).flatten(1, 2)
+        tokens = torch.cat([grid.mean(1, keepdim=True), grid], dim=1)
+        return tokens, tokens.new_ones(tokens.shape[:2], dtype=torch.long)
+
+    def get_text_embeds(self, ids, atts):
+        return self.text_encoder.bert(ids, attention_mask=atts, mode='text',
+                                      return_dict=True).last_hidden_state
+
+    def get_cross_embeds(self, image_embeds, image_atts, text_embeds, text_atts):
+        return self.text_encoder.bert(
+            encoder_embeds=text_embeds, attention_mask=text_atts,
+            encoder_hidden_states=image_embeds, encoder_attention_mask=image_atts,
+            return_dict=True, mode='fusion').last_hidden_state
+
+    def get_features(self, image_embeds, text_embeds):
+        image = F.normalize(self.vision_proj(image_embeds[:, 0]).float(), dim=-1)
+        text = F.normalize(self.text_proj(text_embeds[:, 0]).float(), dim=-1)
+        return image, text
+
+    def matching_loss(self, images, texts, masks, group, smoothing=0.0):
+        i, t = group
+        x = images[i.flatten()]
+        att = x.new_ones(x.shape[:2], dtype=torch.long)
+        fused = self.get_cross_embeds(x, att, texts[t.flatten()], masks[t.flatten()])
+        logits = self.itm_head(fused[:, 0])
+        labels = torch.zeros_like(i)
+        labels[:, 0] = 1
+        return F.cross_entropy(logits, labels.flatten(), label_smoothing=smoothing)

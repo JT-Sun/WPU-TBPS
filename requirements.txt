@@ -1,0 +1,11 @@
+torch==2.2.2
+torchvision==0.17.2
+numpy==1.26.4
+timm==0.9.16
+transformers==4.27.0
+huggingface-hub==0.16.4
+tokenizers==0.13.3
+safetensors==0.4.5
+Pillow==10.4.0
+PyYAML==6.0.3
+nltk==3.9.1

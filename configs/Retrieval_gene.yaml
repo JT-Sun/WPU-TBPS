@@ -1,0 +1,23 @@
+dataset: gene
+image_root: images/MALS
+train_file: [data/filtered_mals.json]
+
+vision_encoder: swinv2_base_window12to24_192to384.ms_in22k_ft_in1k
+image_res: 384
+drop_path_rate: 0.2
+text_config: configs/config_bert.json
+text_encoder: bert-base-uncased
+embed_dim: 2048
+temp: 0.07
+max_words: 56
+max_tokens: 56
+mask_prob: 0.25
+max_masks: 10
+erasing_p: 0.6
+
+batch_size_train: 70
+epochs: 32
+lr: 1.0e-4
+weight_decay: 0.01
+warmup_steps: 2600
+min_lr: 1.0e-5

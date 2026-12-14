@@ -1,0 +1,35 @@
+dataset: rstp
+image_root: images/RSTPReid
+train_file: [data/finetune/rstp_train.json]
+test_file: data/finetune/rstp_test.json
+
+vision_encoder: swinv2_base_window12to24_192to384.ms_in22k_ft_in1k
+image_res: 384
+drop_path_rate: 0.2
+text_config: configs/config_bert.json
+text_encoder: bert-base-uncased
+embed_dim: 2048
+temp: 0.07
+max_words: 56
+max_tokens: 56
+mask_prob: 0.25
+max_masks: 10
+erasing_p: 0.6
+
+batch_size_train: 35
+epochs: 30
+lr: 1.0e-4
+weight_decay: 0.01
+warmup_epochs: 3
+min_lr: 0.0
+eda_weight: 0.8
+label_smoothing: 0.1
+
+alpha: 0.5
+beta: 0.1
+gitm_k: 2
+
+batch_size_test: 32
+batch_size_test_text: 128
+k_test: 128
+lambda_itc: 0.002
